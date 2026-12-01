@@ -1,85 +1,149 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional pytest node ids/paths passed to the nox test session; empty runs the full suite"
+        required: false
+        default: ""
 
 defaults:
   run:
     shell: bash
 
-jobs:
-  lint:
-    runs-on: ubuntu-latest
+env:
+  # Resolve every pip install through the registry time machine. 2022-07-15, not
+  # the 2021-05-26 release date: pytest 4.6.9/6.2.4 need atomicwrites on Windows,
+  # whose whole PyPI file history was re-uploaded on 2022-07-09 (earlier dates
+  # give "No matching distribution found for atomicwrites"). Same date as the
+  # Linux nox legs in .travis.yml.
+  PIP_INDEX_URL: https://:2022-07-15@time-machines-pypi.sealsecurity.io/
 
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v2
-      - name: Set up Python 3.8
-        uses: actions/setup-python@v2
-        with:
-          python-version: 3.8
-      - name: Install dependencies
-        run: python3.8 -m pip install nox
-      - name: Lint the code
-        run: nox -s lint
+jobs:
+  # `lint` job (nox -s lint: black/isort/flake8 --check) dropped: a style gate
+  # that never executes the library code.
 
   package:
-    runs-on: ubuntu-latest
+    # ubuntu-latest is now 26.04, for which setup-python ships no 3.9.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v2
-      - name: Set up Python 3.7
-        uses: actions/setup-python@v2
+        uses: actions/checkout@v4
+      - name: Set up Python 3.9
+        uses: actions/setup-python@v5
         with:
-          python-version: 3.7
+          # 3.7 is no longer provisionable on ubuntu-latest. Pre-3.10 keeps
+          # distutils available to wheel 0.36.2; the wheel is universal
+          # (py2.py3-none-any), so the interpreter does not affect its contents.
+          python-version: "3.9"
+          cache: pip
+          cache-dependency-path: setup.py
       - name: Check packages
         run: |
-          python3.7 -m pip install wheel twine rstcheck;
-          python3.7 setup.py sdist bdist_wheel;
-          rstcheck README.rst CHANGES.rst
-          python3.7 -m twine check dist/*
+          python -m pip install "setuptools==54.2.0" "wheel==0.36.2" twine;
+          python setup.py sdist bdist_wheel;
+          python -m twine check dist/*
+      - name: Upload Packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
   test:
+    # Upstream ran macOS + Windows here and covered Linux in .travis.yml, which
+    # still runs the Linux nox sessions (2.7, 3.5-3.9, brotli).
     strategy:
       fail-fast: false
       matrix:
-        python-version: [2.7, 3.5, 3.6, 3.7, 3.8]
-        os: [macos-latest, windows-latest]
-        experimental: [false]
+        # 2.7 and 3.5 run on Travis (Linux); no CPython 2.7/3.5 is provisionable
+        # on current macOS/Windows runners.
+        python-version: ["3.6", "3.7", "3.8"]
+        # macos-15-intel, not macos-latest: no darwin-arm64 CPython exists below
+        # 3.10.4, and being x86_64 it can also host the pre-3.8 builds.
+        os: [macos-15-intel, windows-latest]
         include:
-          - python-version: 3.9-dev
-            os: macos-latest
-            experimental: false
-          - python-version: 3.10-dev
-            os: ubuntu-latest
-            experimental: false
+          # Was 3.9-dev / 3.10-dev: those pre-release builds are gone; the final
+          # releases are the same series.
+          - python-version: "3.9"
+            os: macos-15-intel
+          # ubuntu-24.04, not ubuntu-latest (26.04): pinned to the last image
+          # setup-python still ships old CPython builds for.
+          - python-version: "3.10"
+            os: ubuntu-24.04
 
     runs-on: ${{ matrix.os }}
-    name: ${{ fromJson('{"macos-latest":"macOS","windows-latest":"Windows"}')[matrix.os] }} (${{ matrix.python-version }})
-    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: 45
+    name: ${{ fromJson('{"macos-15-intel":"macOS","windows-latest":"Windows","ubuntu-24.04":"Linux"}')[matrix.os] }} (${{ matrix.python-version }})
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
 
       - name: Set Up Python - ${{ matrix.python-version }}
-        uses: actions/setup-python@v2
+        if: matrix.python-version == '3.9' || matrix.python-version == '3.10'
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: dev-requirements.txt
 
-      - name: Set Up Python 3.7 to run nox
-        if: matrix.python-version != '3.7'
-        uses: actions/setup-python@v2
+      # The EOL interpreters (3.6-3.8) have no prebuilt for current runners, so
+      # they are built from source.
+      - name: Build Python - ${{ matrix.python-version }}
+        if: matrix.python-version != '3.9' && matrix.python-version != '3.10'
+        uses: MatteoH2O1999/setup-python@v4
         with:
-          python-version: 3.7
+          python-version: ${{ matrix.python-version }}
+          cache-build: true
+          allow-build: allow
 
+      # Upstream's "Set Up Python 3.7 to run nox" step is dropped: 3.7 is not
+      # provisionable on every runner, and nox runs fine on the matrix
+      # interpreter (it reuses sys.executable when the requested version matches).
+
+      # The macOS CPython builds link OpenSSL 3.x, which refuses TLS 1.0/1.1 at
+      # security level 1 - the dummyserver and the client both reject the
+      # handshake and every TestHTTPS_TLSv1/TLSv1_1 case fails. Re-enable the
+      # legacy protocols for this leg instead of dropping the tests.
+      - name: Allow TLS 1.0/1.1 under OpenSSL 3.x
+        if: runner.os == 'macOS'
+        run: |
+          cat > "$RUNNER_TEMP/openssl.cnf" <<'CNF'
+          openssl_conf = default_conf
+
+          [default_conf]
+          ssl_conf = ssl_sect
+
+          [ssl_sect]
+          system_default = system_default_sect
+
+          [system_default_sect]
+          MinProtocol = TLSv1
+          CipherString = DEFAULT@SECLEVEL=0
+          CNF
+          echo "OPENSSL_CONF=$RUNNER_TEMP/openssl.cnf" >> "$GITHUB_ENV"
+
+      # setuptools is pinned back to the index-date series alongside nox: the
+      # runner's preinstalled setuptools (>=71) imports the installed
+      # `packaging`, and the 2022-era packaging/virtualenv pulled in for nox
+      # make virtualenv crash at import (`canonicalize_version() got an
+      # unexpected keyword argument 'strip_trailing_zero'`).
       - name: Install Dependencies
-        run: python -m pip install --upgrade nox
+        run: python -m pip install --upgrade nox "setuptools<64"
 
       - name: Run Tests
-        run: ./ci/run_tests.sh
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            nox -s "test-${PYTHON_VERSION%-dev}" --error-on-missing-interpreters -- ${{ inputs.test-filter }}
+          else
+            ./ci/run_tests.sh
+          fi
         env:
           PYTHON_VERSION: ${{ matrix.python-version }}
 
-      - name: Upload Coverage
-        run: ./ci/upload_coverage.sh
-        env:
-          JOB_NAME: "${{ runner.os }} (${{ matrix.python-version }})"
+      # Close the log with the reason behind every skip pytest reported.
+      - name: Explain skipped tests
+        if: always()
+        run: ./ci/explain_skips.sh

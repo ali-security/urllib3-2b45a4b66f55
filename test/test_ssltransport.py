@@ -186,6 +186,12 @@ class SingleTLSLayerTestCase(SocketDummyServerTestCase):
         validate_response(response)
 
     @pytest.mark.timeout(PER_TEST_TIMEOUT)
+    @pytest.mark.skipif(
+        ssl.OPENSSL_VERSION_INFO >= (3,),
+        reason="SSLObject.shared_ciphers() returns None on the client side under "
+        "OpenSSL 3.x (CPython links it on current macOS runners); the test asserts "
+        "a non-empty list, which only OpenSSL 1.x provides.",
+    )
     def test_ssl_object_attributes(self):
         """Ensures common ssl attributes are exposed"""
         self.start_dummy_server()

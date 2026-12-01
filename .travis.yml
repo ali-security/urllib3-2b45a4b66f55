@@ -6,13 +6,20 @@ before_install:
   - env
   - openssl version
   - python -c "import ssl; print(ssl.OPENSSL_VERSION)"
+  # The Travis image's /etc/hosts maps `localhost` but not the FQDN form
+  # `localhost.`, so test/__init__.py's RESOLVES_LOCALHOST_FQDN is False and
+  # every @resolvesLocalhostFQDN test skips ("Can't resolve localhost.").
+  - echo "127.0.0.1 localhost." | sudo tee -a /etc/hosts
 
 install:
   - ./ci/install.sh
 
 script:
   - ./ci/run.sh
-  - ./ci/upload_coverage.sh
+
+# Close each leg's log with the reason behind every skip pytest reported.
+after_script:
+  - ./ci/explain_skips.sh
 
 cache:
   directories:
@@ -29,9 +36,14 @@ env:
     - PYPI_USERNAME=urllib3
     # PYPI_PASSWORD is set in Travis control panel.
 
+    # Resolve nox and the test dependency graph through the registry time
+    # machine. 2022-07-15, not the 2021-05-26 release date: pytest 4.6.9 needs
+    # atomicwrites, whose whole PyPI file history was re-uploaded on 2022-07-09,
+    # so earlier dates give "No matching distribution found for atomicwrites".
+    # Same date the macOS/Windows legs in .github/workflows/ci.yml use.
+    - PIP_INDEX_URL=https://:2022-07-15@time-machines-pypi.sealsecurity.io/
+
 jobs:
-  allow_failures:
-    - python: nightly
   include:
     # Unit tests
     - python: 2.7
@@ -44,18 +56,18 @@ jobs:
       env: NOX_SESSION=test-3.7
     - python: 3.8
       env: NOX_SESSION=test-3.8
-    - python: 3.9-dev
+    # Was `3.9-dev`: the dev pre-release archive is gone; 3.9 final is the same series.
+    - python: 3.9
       env: NOX_SESSION=test-3.9
-    - python: nightly
-      env: NOX_SESSION=test-3.10
-    - python: pypy2.7-6.0
-      env: NOX_SESSION=test-pypy
-    - python: pypy3.5-6.0
-      env: NOX_SESSION=test-pypy
+    # `nightly` (test-3.10) dropped: Travis's nightly now resolves to a 3.15 dev
+    # build, so the test-3.10 nox session finds no interpreter. Python 3.10 runs
+    # on the GitHub side (.github/workflows/ci.yml ubuntu 3.10 leg), as upstream did.
+    # PyPy legs dropped: Travis no longer serves pypy2.7-6.0 / pypy3.5-6.0 archives for xenial (404 on travis-ci-language-archives).
 
     # Extras
-    - python: 2.7
-      env: NOX_SESSION=app_engine GAE_SDK_PATH=${HOME}/.cache/google_appengine
+    # app_engine leg dropped: gcp-devrel-py-tools download-appengine-sdk lists
+    # the retired gs://appengine-sdks bucket, which now answers 401 Unauthorized,
+    # so the App Engine SDK cannot be installed.
     - python: 2.7
       env: NOX_SESSION=google_brotli-2
     - python: 3.7

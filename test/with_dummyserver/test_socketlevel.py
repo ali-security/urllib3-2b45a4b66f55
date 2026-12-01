@@ -39,6 +39,7 @@ import select
 import shutil
 import socket
 import ssl
+import sys
 import tempfile
 from collections import OrderedDict
 from test import (
@@ -1851,6 +1852,12 @@ class TestRetryPoolSizeDrainFail(SocketDummyServerTestCase):
 
 class TestBrokenPipe(SocketDummyServerTestCase):
     @notWindows
+    @pytest.mark.skipif(
+        sys.platform == "darwin",
+        reason="darwin/BSD raises ECONNRESET where Linux raises EPIPE for the "
+        "shut-down peer, so the broken-pipe path this test targets is Linux-only; "
+        "it still runs on the Linux legs.",
+    )
     def test_ignore_broken_pipe_errors(self, monkeypatch):
         # On Windows an aborted connection raises an error on
         # attempts to read data out of a socket that's been closed.
