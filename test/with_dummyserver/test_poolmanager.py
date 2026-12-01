@@ -1,3 +1,4 @@
+import io
 import json
 from test import LONG_TIMEOUT
 
@@ -5,6 +6,7 @@ import pytest
 
 from dummyserver.server import HAS_IPV6
 from dummyserver.testcase import HTTPDummyServerTestCase, IPv6HTTPDummyServerTestCase
+from urllib3._collections import HTTPHeaderDict
 from urllib3.connectionpool import port_by_scheme
 from urllib3.exceptions import MaxRetryError, URLSchemeUnknown
 from urllib3.poolmanager import PoolManager
@@ -221,6 +223,69 @@ class TestPoolManager(HTTPDummyServerTestCase):
             assert r._pool.num_requests == 2
             assert r._pool.num_connections == 1
             assert len(http.pools) == 1
+
+    def test_303_redirect_makes_request_lose_body(self):
+        with PoolManager() as http:
+            response = http.request(
+                "POST",
+                "%s/redirect" % self.base_url,
+                fields={
+                    "target": "%s/headers_and_params" % self.base_url,
+                    "status": "303 See Other",
+                },
+            )
+        data = json.loads(response.data.decode("utf-8"))
+        assert data["params"] == {}
+        assert "Content-Type" not in HTTPHeaderDict(data["headers"])
+
+    @pytest.mark.parametrize("chunked_via", ["kwarg", "header"])
+    def test_303_redirect_makes_request_lose_body_framing(self, chunked_via):
+        # The body is dropped, so the redirected GET must not keep announcing
+        # a chunked body that it is never going to send.
+        request_headers = {}
+        kw = {}
+        if chunked_via == "kwarg":
+            kw["chunked"] = True
+            body = iter([b"xxxxxxxx"])
+        else:
+            # Without chunked=True the caller that sets the header frames the
+            # body itself. Exposing only read() keeps httplib from adding a
+            # Content-Length, and works where an iterator does not (Python 2).
+            request_headers["Transfer-Encoding"] = "chunked"
+
+            class FramedBody(object):
+                def __init__(self, data):
+                    self.read = io.BytesIO(data).read
+
+            body = FramedBody(b"8\r\nxxxxxxxx\r\n0\r\n\r\n")
+        # A leaked header would leave the server waiting for a chunk: time out
+        # instead of hanging.
+        with PoolManager(timeout=LONG_TIMEOUT) as http:
+            response = http.request(
+                "POST",
+                "%s/redirect?target=%s/headers_and_params"
+                % (self.base_url, self.base_url),
+                body=body,
+                headers=request_headers,
+                **kw
+            )
+        headers = HTTPHeaderDict(json.loads(response.data.decode("utf-8"))["headers"])
+        assert "Transfer-Encoding" not in headers
+        assert "Content-Length" not in headers
+
+    def test_303_redirect_with_body_pos(self):
+        # The body is dropped, so the position recorded to rewind it has to go
+        # as well, otherwise the redirect tries to rewind a body that is gone.
+        with PoolManager() as http:
+            response = http.urlopen(
+                "POST",
+                "%s/redirect?target=%s/echo" % (self.base_url, self.base_url),
+                body=io.BytesIO(b"the data"),
+                headers={"Content-Length": "8"},
+                body_pos=0,
+            )
+        assert response.status == 200
+        assert response.data == b""
 
     def test_unknown_scheme(self):
         with PoolManager() as http:

@@ -409,6 +409,51 @@ class TestConnectionPool(HTTPDummyServerTestCase):
             assert r.status == 200
             assert r.data == b"Dummy server!"
 
+    def test_303_redirect_makes_request_lose_body(self):
+        with HTTPConnectionPool(self.host, self.port) as pool:
+            response = pool.request(
+                "POST",
+                "/redirect",
+                fields={"target": "/headers_and_params", "status": "303 See Other"},
+            )
+        data = json.loads(response.data.decode("utf-8"))
+        assert data["params"] == {}
+        assert "Content-Type" not in HTTPHeaderDict(data["headers"])
+
+    @pytest.mark.parametrize("chunked_via", ["kwarg", "header"])
+    def test_303_redirect_makes_request_lose_body_framing(self, chunked_via):
+        # The body is dropped, so the redirected GET must not keep announcing
+        # a chunked body that it is never going to send.
+        request_headers = {}
+        kw = {}
+        if chunked_via == "kwarg":
+            kw["chunked"] = True
+            body = iter([b"xxxxxxxx"])
+        else:
+            # Without chunked=True the caller that sets the header frames the
+            # body itself. Exposing only read() keeps httplib from adding a
+            # Content-Length, and works where an iterator does not (Python 2).
+            request_headers["Transfer-Encoding"] = "chunked"
+
+            class FramedBody(object):
+                def __init__(self, data):
+                    self.read = io.BytesIO(data).read
+
+            body = FramedBody(b"8\r\nxxxxxxxx\r\n0\r\n\r\n")
+        # A leaked header would leave the server waiting for a chunk: time out
+        # instead of hanging.
+        with HTTPConnectionPool(self.host, self.port, timeout=LONG_TIMEOUT) as pool:
+            response = pool.request(
+                "POST",
+                "/redirect?target=/headers_and_params",
+                body=body,
+                headers=request_headers,
+                **kw
+            )
+        headers = HTTPHeaderDict(json.loads(response.data.decode("utf-8"))["headers"])
+        assert "Transfer-Encoding" not in headers
+        assert "Content-Length" not in headers
+
     def test_bad_connect(self):
         with HTTPConnectionPool("badhost.invalid", self.port) as pool:
             with pytest.raises(MaxRetryError) as e:
@@ -1321,7 +1366,8 @@ class TestFileBodiesOnRetryOrRedirect(HTTPDummyServerTestCase):
                 raise IOError
 
         body = BadTellObject(b"the data")
-        url = "/redirect?target=/successful_retry"
+        # A 307 keeps the body, so it has to be rewound for the redirect.
+        url = "/redirect?target=/successful_retry&status=307"
         # httplib uses fileno if Content-Length isn't supplied,
         # which is unsupported by BytesIO.
         headers = {"Content-Length": "8"}
@@ -1329,6 +1375,23 @@ class TestFileBodiesOnRetryOrRedirect(HTTPDummyServerTestCase):
             with pytest.raises(UnrewindableBodyError) as e:
                 pool.urlopen("PUT", url, headers=headers, body=body)
             assert "Unable to record file position for" in str(e.value)
+
+    def test_303_redirect_with_failed_tell(self):
+        """A 303 drops the body, so it never needs to be rewound"""
+
+        class BadTellObject(io.BytesIO):
+            def tell(self):
+                raise IOError
+
+        body = BadTellObject(b"the data")
+        url = "/redirect?target=/echo"
+        # httplib uses fileno if Content-Length isn't supplied,
+        # which is unsupported by BytesIO.
+        headers = {"Content-Length": "8"}
+        with HTTPConnectionPool(self.host, self.port, timeout=0.1) as pool:
+            resp = pool.urlopen("PUT", url, headers=headers, body=body)
+        assert resp.status == 200
+        assert resp.data == b""
 
 
 class TestRetryPoolSize(HTTPDummyServerTestCase):
